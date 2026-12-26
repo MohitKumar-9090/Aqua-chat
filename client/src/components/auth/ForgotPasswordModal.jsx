@@ -23,7 +23,7 @@ export default function ForgotPasswordModal({ onClose }) {
     setBusy(true);
     try {
       await sendPasswordReset(email);
-      setSuccess(`Password reset link sent to ${email.trim()}`);
+      setSuccess('If the account exists, check your inbox.');
     } catch (err) {
       setError(mapAuthError(err));
     } finally {

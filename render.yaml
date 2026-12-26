@@ -3,14 +3,12 @@ services:
     name: aqua-chat-server
     env: node
     rootDir: server
-    buildCommand: rm -f ../package.json ../package-lock.json && npm install
+    buildCommand: cd .. && npm ci --omit=dev --workspace server
     startCommand: npm start
     envVars:
       - key: NODE_ENV
         value: production
       - key: CLIENT_URL
-        sync: false
-      - key: MONGODB_URI
         sync: false
       - key: CLOUDINARY_CLOUD_NAME
         sync: false

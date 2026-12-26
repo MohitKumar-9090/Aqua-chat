@@ -1,135 +1,196 @@
 rules_version = '2';
-
 service cloud.firestore {
   match /databases/{database}/documents {
-    function signedIn() {
-      return request.auth != null;
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function member(data) { return signedIn() && uid() in data.participantIds; }
+    function admin(data) {
+      return member(data) && data.type == 'group' &&
+        (uid() in data.get('adminIds', data.get('admins', [])) ||
+          uid() == data.get('createdBy', data.get('creatorId', '')));
     }
-
-    function isParticipant(chatId) {
-      return signedIn() &&
-        (
-          request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participantIds
-        );
+    function ownListChange(key) {
+      let before = resource.data.get(key, []);
+      let after = request.resource.data.get(key, []);
+      return before.removeAll([uid()]) == after.removeAll([uid()]) &&
+        after.size() <= before.size() + 1;
     }
-
-    function onlyConnectionsChanged() {
-      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['connections']);
+    function addedSelf(key) {
+      let before = resource.data.get(key, []);
+      let after = request.resource.data.get(key, []);
+      return before == after || (after == before.concat([uid()]) && !(uid() in before));
     }
-
-    function connectionsOf(userData) {
-      return 'connections' in userData ? userData.connections : [];
+    function accepted(sender) {
+      let id = sender + '_' + uid();
+      let path = /databases/$(database)/documents/connectionRequests/$(id);
+      return getAfter(path).data.status == 'accepted' && getAfter(path).data.receiverId == uid()
+        && getAfter(path).data.senderId == sender;
     }
-
-    function canChangeConnectionList(userId) {
-      return (request.auth.uid != userId) &&
-        onlyConnectionsChanged() &&
-        (
-          request.auth.uid in connectionsOf(resource.data) ||
-          request.auth.uid in connectionsOf(request.resource.data)
-        );
+    function blocks(a,b) {
+      let ref = /databases/$(database)/documents/users/$(a);
+      return exists(ref) && (b in get(ref).data.get('blocked', []) || b in get(ref).data.get('blockedUsers', []));
     }
-
-    match /users/{userId} {
+    function canSend(chat) {
+      let ids = chat.participantIds;
+      return chat.type == 'direct'
+        ? (ids.size() == 2 && !blocks(ids[0],ids[1]) && !blocks(ids[1],ids[0]))
+        : (!chat.get('messagesRestricted',false) || admin(chat));
+    }
+    match /users/{id} {
       allow read: if signedIn();
-      allow create: if signedIn() && request.auth.uid == userId;
+      allow create: if signedIn() && uid() == id;
       allow update: if signedIn() && (
-        request.auth.uid == userId ||
-        canChangeConnectionList(userId)
-      );
-
-      match /blocked/{blockedUid} {
-        allow read: if signedIn() && (
-          request.auth.uid == userId ||
-          request.auth.uid == blockedUid
-        );
-        allow write: if signedIn() && request.auth.uid == userId;
+        (uid() == id && !changed().hasAny(['blockedBy'])) ||
+        (changed().hasOnly(['blockedBy']) && ownListChange('blockedBy') && uid() != id) ||
+        (changed().hasOnly(['connections']) && ownListChange('connections') &&
+          (!(uid() in request.resource.data.connections) || accepted(id))));
+      match /blocked/{other} {
+        allow read: if signedIn() && uid() in [id,other];
+        allow write: if signedIn() && uid() == id;
       }
-
-      match /blockedBy/{blockerId} {
-        allow read: if signedIn() && (
-          request.auth.uid == userId ||
-          request.auth.uid == blockerId
-        );
-        allow create: if signedIn() &&
-          request.auth.uid == blockerId &&
-          request.resource.data.blockerId == request.auth.uid;
-        allow delete: if signedIn() && request.auth.uid == blockerId;
-        allow update: if false;
+      match /blockedBy/{other} {
+        allow read: if signedIn() && uid() in [id,other];
+        allow write: if signedIn() && uid() == other;
       }
+      match /private/push {
+        allow read, delete: if signedIn() && uid() == id;
+        allow create, update: if signedIn() && uid() == id && request.resource.data.keys().hasOnly(['fcmTokens','updatedAt']) && request.resource.data.fcmTokens is list && request.resource.data.fcmTokens.size() <= 20;
+      }
+      match /preferences/{key} { allow read, write: if signedIn() && uid() == id; }
     }
-
-    match /connectionRequests/{requestId} {
-      allow read: if signedIn() && (
-        resource.data.senderId == request.auth.uid ||
-        resource.data.receiverId == request.auth.uid
-      );
-      allow create: if signedIn() &&
-        requestId == request.auth.uid + '_' + request.resource.data.receiverId &&
-        request.resource.data.senderId == request.auth.uid &&
-        request.resource.data.receiverId != request.auth.uid &&
-        request.resource.data.status == 'pending';
-      allow update: if signedIn() &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'createdAt']) &&
-        (
-          (
-            resource.data.receiverId == request.auth.uid &&
-            request.resource.data.status in ['accepted', 'rejected']
-          ) ||
-          (
-            resource.data.senderId == request.auth.uid &&
-            request.resource.data.senderId == resource.data.senderId &&
-            request.resource.data.receiverId == resource.data.receiverId &&
-            request.resource.data.status == 'pending'
-          )
-        );
-      allow delete: if false;
+    match /connectionRequests/{id} {
+      function validRequest() {
+        let d = request.resource.data;
+        return d.senderId == uid() && d.receiverId != uid() && id == uid() + '_' + d.receiverId &&
+          d.status == 'pending' && !blocks(d.receiverId,uid()) && !blocks(uid(),d.receiverId);
+      }
+      allow read: if signedIn() && uid() in [resource.data.senderId,resource.data.receiverId];
+      allow create: if signedIn() && validRequest();
+      allow update: if signedIn() && (
+        (uid() == resource.data.receiverId && resource.data.status == 'pending' &&
+          changed().hasOnly(['status']) && request.resource.data.status in ['accepted','rejected']) ||
+        (uid() == resource.data.senderId && request.resource.data.receiverId == resource.data.receiverId && validRequest()));
+    }
+    match /connections/{id} {
+      allow read: if member(resource.data);
+      allow create, update: if member(request.resource.data) && request.resource.data.participantIds.size() == 2 &&
+        (resource == null || (member(resource.data) && resource.data.participantIds.toSet() == request.resource.data.participantIds.toSet())) &&
+        (request.resource.data.status == 'disconnected' || accepted(request.resource.data.participantIds[0]));
+    }
+    match /groupInvites/{inviteId} {
+      allow get: if signedIn() && resource.data.expiresAt > request.time;
+      allow create: if signedIn() && request.resource.data.createdBy == uid() &&
+        request.resource.data.expiresAt > request.time &&
+        request.resource.data.expiresAt <= request.time + duration.value(25,'h') &&
+        admin(get(/databases/$(database)/documents/chats/$(request.resource.data.chatId)).data);
+      allow delete: if signedIn() && resource.data.createdBy == uid();
+    }
+    match /joinProofs/{id} {
+      allow write: if signedIn() && uid() == id && request.resource.data.keys().hasOnly(['inviteId']);
     }
 
     match /chats/{chatId} {
-      allow read: if signedIn() && request.auth.uid in resource.data.participantIds;
-      allow create: if signedIn() && request.auth.uid in request.resource.data.participantIds;
-      allow update: if signedIn() && request.auth.uid in resource.data.participantIds;
-      allow delete: if signedIn() &&
-        request.auth.uid in resource.data.participantIds &&
-        (
-          resource.data.type == 'direct' ||
-          ('createdBy' in resource.data && resource.data.createdBy == request.auth.uid) ||
-          ('adminIds' in resource.data && request.auth.uid in resource.data.adminIds)
-        );
-
+      function invited() {
+        let id = getAfter(/databases/$(database)/documents/joinProofs/$(uid())).data.inviteId;
+        let invite = get(/databases/$(database)/documents/groupInvites/$(id)).data;
+        return invite.chatId == chatId && invite.expiresAt > request.time &&
+          invite.createdBy in resource.data.get('adminIds',resource.data.get('admins',[]));
+      }
+      allow update: if signedIn() && resource.data.type == 'group' && changed().hasOnly(['participantIds']) &&
+        addedSelf('participantIds') && invited();
+      function ordinaryUpdate() {
+        let d = request.resource.data;
+        return changed().hasOnly(['lastMessage','lastMessageAt','updatedAt','unreadCounts','lastReadAt','readState','hiddenFor','participantIds','participants']) &&
+          d.participantIds.toSet() == resource.data.participantIds.toSet() &&
+          d.participantIds.size() == resource.data.participantIds.size() &&
+          (!changed().hasAny(['participants']) || d.participants.toSet() == d.participantIds.toSet()) &&
+          d.get('readState',{}).diff(resource.data.get('readState',{})).affectedKeys().hasOnly([uid()]) &&
+          d.get('lastReadAt',{}).diff(resource.data.get('lastReadAt',{})).affectedKeys().hasOnly([uid()]);
+      }
+      function joinAnnouncements() {
+        let id = resource.data.get('communityId', '');
+        return id != '' && resource.data.type == 'group' && changed().hasOnly(['participantIds','participants']) &&
+          addedSelf('participantIds') && addedSelf('participants') &&
+          uid() in getAfter(/databases/$(database)/documents/communities/$(id)).data.memberIds;
+      }
+      function leaving() {
+        let d = request.resource.data;
+        return resource.data.type == 'group' &&
+          changed().hasOnly(['participantIds','participants','admins','adminIds','updatedAt']) &&
+          d.participantIds == resource.data.participantIds.removeAll([uid()]) &&
+          d.get('adminIds',d.get('admins',[])) == resource.data.get('adminIds',resource.data.get('admins',[])).removeAll([uid()]);
+      }
+      allow read: if member(resource.data);
+      allow create: if member(request.resource.data) && (
+        (request.resource.data.type == 'direct' && request.resource.data.participantIds.toSet().size() == 2 &&
+         request.resource.data.participantIds.size() == 2 &&
+         chatId == 'direct_' + request.resource.data.participantIds[0] + '_' + request.resource.data.participantIds[1]) ||
+        admin(request.resource.data));
+      allow update: if signedIn() && joinAnnouncements();
+      allow update: if member(resource.data) && (ordinaryUpdate() || leaving() ||
+        (admin(resource.data) && !changed().hasAny(['type','createdBy','creatorId'])));
+      allow delete: if admin(resource.data);
       match /messages/{messageId} {
-        allow read: if isParticipant(chatId);
-        allow create: if isParticipant(chatId) && request.resource.data.senderId == request.auth.uid;
-        allow update: if signedIn() && (
-          request.auth.uid == resource.data.senderId ||
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seenBy', 'deliveredTo', 'deletedFor'])
-        );
-        allow delete: if signedIn();
+        function chat() { return get(/databases/$(database)/documents/chats/$(chatId)).data; }
+        function validBody() {
+          let d = request.resource.data;
+          return d.get('body','') is string && d.get('body','').size() <= 16384 &&
+            (d.get('mediaUrl','') == '' || d.mediaUrl.matches('https://.+') || (d.type in ['event','poll'] && d.mediaUrl is string && d.mediaUrl.size() < 16384));
+        }
+        function receipts() {
+          let d = request.resource.data;
+          return changed().hasOnly(['seenBy','deliveredTo','readBy','deletedFor','seenAt','deliveredAt','status','seen','delivered']) &&
+            addedSelf('seenBy') && addedSelf('deliveredTo') && addedSelf('readBy') && addedSelf('deletedFor') &&
+            (!changed().hasAny(['seen','seenAt','deliveredAt','delivered','status']) ||
+              (resource.data.senderId != uid() && uid() in d.get('deliveredTo',[]) &&
+                d.get('status','delivered') in ['delivered','seen'] &&
+                (d.get('status','') != 'seen' || uid() in d.get('seenBy',[]))));
+        }
+        function response() {
+          let r = request.resource.data.get('responses',{});
+          return resource.data.type in ['poll','event'] && changed().hasOnly(['responses']) &&
+            r.diff(resource.data.get('responses',{})).affectedKeys().hasOnly([uid()]) &&
+            r[uid()] is string && r[uid()].size() < 512;
+        }
+        function reaction() {
+          let r = request.resource.data.get('reactions',{});
+          return changed().hasOnly(['reactions']) &&
+            r.diff(resource.data.get('reactions',{})).affectedKeys().hasOnly([uid()]) &&
+            r.get(uid(),'') is string && r.get(uid(),'').size() <= 32;
+        }
+        function authorChange() {
+          let d = request.resource.data;
+          return uid() == resource.data.senderId &&
+            ((changed().hasOnly(['body','editedAt']) && resource.data.type == 'text' &&
+              !resource.data.get('deletedForEveryone',false) && !resource.data.get('isDeleted',false) &&
+              d.editedAt == request.time && d.body is string && d.body.size() > 0 && d.body.size() <= 4096) ||
+             (changed().hasOnly(['type','body','mediaUrl','fileName','deletedBy','deletedAt','deletedForEveryone','isDeleted']) &&
+              d.deletedBy == uid() && d.body == '' && d.mediaUrl == '' && (d.get('deletedForEveryone',false) || d.type == 'deleted')));
+        }
+        allow read: if member(chat());
+        allow create: if member(chat()) && request.resource.data.senderId == uid() && validBody() && canSend(chat()) &&
+          request.resource.data.get('seenBy',[]).toSet().hasOnly([uid()]) &&
+          request.resource.data.get('deliveredTo',[]).toSet().hasOnly([uid()]);
+        allow update: if member(chat()) && (authorChange() || reaction() || receipts() || response());
+        allow delete: if member(chat()) && (uid() == resource.data.senderId || admin(chat()));
       }
     }
-
-    match /statuses/{statusId} {
+    match /statuses/{id} {
       allow read: if signedIn();
-      allow create: if signedIn() &&
-        request.resource.data.userId == request.auth.uid &&
-        (!('ownerId' in request.resource.data) || request.resource.data.ownerId == request.auth.uid) &&
-        request.resource.data.expiresAt is timestamp;
-      allow update: if signedIn() &&
-        (
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seenBy']) ||
-          (
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['visibility', 'selectedViewerIds']) &&
-            (
-              resource.data.userId == request.auth.uid ||
-              ('ownerId' in resource.data && resource.data.ownerId == request.auth.uid)
-            )
-          )
-        );
-      allow delete: if signedIn() && (
-        resource.data.userId == request.auth.uid ||
-        ('ownerId' in resource.data && resource.data.ownerId == request.auth.uid)
-      );
+      allow create: if signedIn() && request.resource.data.userId == uid() &&
+        request.resource.data.expiresAt is timestamp && request.resource.data.expiresAt <= request.time + duration.value(25,'h');
+      allow update: if signedIn() && ((changed().hasOnly(['seenBy']) && addedSelf('seenBy')) ||
+        (resource.data.userId == uid() && changed().hasOnly(['visibility','selectedViewerIds'])));
+      allow delete: if signedIn() && resource.data.userId == uid();
     }
+    match /communities/{id} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.resource.data.creatorId == uid() && uid() in request.resource.data.admins;
+      allow update: if signedIn() && (uid() in resource.data.admins || (changed().hasOnly(['memberIds']) && ownListChange('memberIds')));
+      allow delete: if signedIn() && uid() in resource.data.admins;
+    }
+    match /reports/{id} { allow create: if signedIn() && request.resource.data.reporterId == uid(); }
+    match /appConfig/version { allow get: if true; }
   }
 }

@@ -1,15 +1,20 @@
-/**
- * Smart Download & Install — Centralized configuration.
- *
- * GITHUB_RELEASES_API – GitHub API endpoint to fetch the latest release metadata.
- * GITHUB_RELEASES_PAGE – Fallback URL if the API call fails.
- * APP_STORE_URL        – Apple App Store link. Leave empty until published.
- */
+const repo = 'MohitKumar-9090/Aqua-chat-app';
+export const releasesPage = 'https://github.com/' + repo + '/releases';
+export const downloadUrl = releasesPage + '/latest/download/AquaChat.apk';
 
-export const GITHUB_RELEASES_API =
-  'https://api.github.com/repos/MohitKumar-9090/Aqua-chat/releases/latest';
-
-export const GITHUB_RELEASES_PAGE =
-  'https://github.com/MohitKumar-9090/Aqua-chat/releases/latest';
-
-export const APP_STORE_URL = '';
+export async function latestAndroidRelease(signal) {
+  const response = await fetch('https://api.github.com/repos/' + repo + '/releases/latest', {
+    signal, credentials: 'omit', cache: 'no-store', headers: { Accept: 'application/vnd.github+json' }
+  });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error('Unable to check GitHub Releases.');
+  const release = await response.json();
+  const tag = release.tag_name;
+  if (release.prerelease || release.draft || !/^v\d+\.\d+\.\d+$/.test(tag)) return null;
+  const asset = release.assets?.find(a => a.name === 'AquaChat.apk' && a.state === 'uploaded' &&
+    Number.isSafeInteger(a.size) && a.size > 0 &&
+    a.browser_download_url === releasesPage + '/download/' + tag + '/AquaChat.apk');
+  if (!asset) return null;
+  return { version: tag, size: (asset.size / 1048576).toFixed(1) + ' MiB',
+    notes: releasesPage + '/tag/' + tag, checksum: /^sha256:[\da-f]{64}$/.test(asset.digest) ? asset.digest.slice(7) : null };
+}

@@ -368,7 +368,7 @@ export const useAuth = () => {
       needsEmailVerification,
       logout: async () => {
         const uid = auth?.currentUser?.uid || firebaseUser?.uid;
-        if (uid) await stopPresenceSession(uid);
+        if (uid) await Promise.race([Promise.allSettled([stopPresenceSession(uid),api.removeMessagingToken(uid)]),new Promise(resolve => setTimeout(resolve,2500))]);
         localStorage.removeItem(SESSION_STORAGE_KEY);
         localStorage.removeItem(PROFILE_STORAGE_KEY);
         if (auth) await signOut(auth);

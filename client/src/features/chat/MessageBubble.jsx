@@ -23,7 +23,7 @@ function LazyImage({ src, alt, className }) {
 }
 
 function MediaContent({ message }) {
-  if (message.deletedForEveryone) return null;
+  if (message.deletedForEveryone || !/^https:\/\//i.test(message.mediaUrl || '')) return null;
 
   if (message.type === 'image' && message.mediaUrl) {
     const optimizedSrc = optimizeCloudinaryUrl(message.mediaUrl, { width: 640, quality: 'auto', format: 'auto' });
@@ -147,7 +147,8 @@ function MessageBubble({
         <div className={`message-meta mt-2 flex items-center justify-end gap-1.5 text-xs ${mine ? 'text-cyan-50' : 'text-slate-400'}`}>
           {message.pending && <Loader2 size={12} className="animate-spin" />}
           {message.status === 'failed' && <span className="font-semibold text-rose-300">Failed</span>}
-          {formatTime(message.createdAt)}
+          {!deleted && Object.keys(message.reactions ?? {}).length > 0 && <span className="rounded-full bg-white px-2 text-slate-800">{[...new Set(Object.values(message.reactions))].join(' ')} {Object.keys(message.reactions).length}</span>}
+          {!deleted && message.editedAt && 'Edited · '}{formatTime(message.createdAt)}
           {mine && !message.pending && message.status !== 'failed' && (
             (() => {
               const isSeen = Array.isArray(message.seenBy) && message.seenBy.some(id => id !== message.senderId);

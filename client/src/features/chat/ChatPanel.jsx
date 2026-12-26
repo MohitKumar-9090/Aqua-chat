@@ -35,6 +35,9 @@ export default function ChatPanel({
   const contactAllowed = chat.type !== 'direct' || canContactUser(blockState, peer?._id);
   const isBlocked = Boolean(peer?._id && blockState?.blocked?.has(peer._id));
 
+  const [stars, setStars] = useState(null);
+  const starred = stars?.chatId === chat._id ? stars.rows : null;
+  const [editing, setEditing] = useState(null);
   const [replyTo, setReplyTo] = useState(null);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState(() => new Set());
@@ -163,6 +166,7 @@ export default function ChatPanel({
           onSearchOpen={() => setSearchOpen(true)}
           onSearchQueryChange={setSearchQuery}
           onSearchClose={() => {
+            setStars(null);
             setSearchOpen(false);
             setSearchQuery('');
           }}
@@ -180,8 +184,12 @@ export default function ChatPanel({
         />
       )}
 
+      {searchOpen && <div className="flex items-center gap-2 bg-white px-3 py-2 text-sm text-cyan-800"><button className="rounded-full bg-cyan-50 px-3 py-2 font-bold" onClick={async () => {
+        if (starred) { setStars(null); return; }
+        try { setStars({ chatId:chat._id, rows:await api.starred(chat._id) }); } catch { toastError('Could not load starred messages.'); }
+      }}>{starred ? 'Show all' : '★ Starred messages'}</button>{starred && <span>{starred.length} starred</span>}</div>}
       <MessageList
-        messages={messages}
+        messages={searchOpen && starred ? starred : messages}
         me={me}
         chat={chat}
         sendEpoch={sendEpoch}
@@ -221,12 +229,36 @@ export default function ChatPanel({
         isMobile={isMobile}
       />
 
+      {editing?.chatId === chat._id && <div className="fixed inset-0 z-[80] grid place-items-center bg-slate-950/40 p-4">
+        <form role="dialog" aria-label="Edit message" className="w-full max-w-md rounded-3xl bg-white p-5 text-slate-800"
+          onKeyDown={e => { if (e.key === 'Escape') setEditing(null); }}
+          onSubmit={async e => {
+            e.preventDefault();
+            const value = e.currentTarget.elements.body.value.trim();
+            if (!value) return;
+            try { await api.editText(chat._id, editing.message, value); setEditing(null); }
+            catch { toastError('Could not edit. Check your connection and reopen the message.'); }
+          }}>
+          <label className="font-bold">Edit message<textarea name="body" required autoFocus maxLength={4096} defaultValue={editing.message.body} className="my-3 w-full rounded-xl border p-3 font-normal"/></label>
+          <div className="flex justify-end gap-4"><button type="button" onClick={() => setEditing(null)}>Cancel</button><button className="rounded-xl bg-cyan-700 px-4 py-2 text-white">Save</button></div>
+        </form>
+      </div>}
+
       {actionMenu && (
         <MessageActionsMenu
           message={actionMenu.message}
           mine={actionMine}
           position={actionMenu.position}
           onClose={() => setActionMenu(null)}
+          onStar={async () => {
+            try {
+              const added = await api.toggleStar(chat._id, actionMessage._id);
+              if (!added && starred) setStars({chatId:chat._id,rows:starred.filter(m => m._id !== actionMessage._id)});
+              toastSuccess(added ? 'Message starred' : 'Star removed');
+            } catch { toastError('Could not update star.'); }
+          }}
+          onReact={emoji => api.react(chat._id, actionMessage._id, emoji).catch(() => toastError('Could not update reaction.'))}
+          onEdit={() => setEditing({ chatId: chat._id, message: actionMessage })}
           onReply={setReplyTo}
           onCopy={copyText}
           onDeleteForMe={handleDeleteForMe}

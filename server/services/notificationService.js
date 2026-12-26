@@ -24,9 +24,7 @@ const isFcmToken = (value) =>
 const eventDocumentId = (eventKey) =>
   createHash('sha256').update(eventKey).digest('base64url');
 
-const logEvent = (event, details = {}) => {
-  console.info(`[Notifications] ${event}`, JSON.stringify(details));
-};
+const logEvent = event => console.info('[Notifications]', event);
 
 const RETRYABLE_FCM_ERRORS = new Set([
   'messaging/internal-error',
@@ -70,7 +68,7 @@ const removeInvalidTokens = async (admin, userRef, tokens) => {
   await userRef.update({
     fcmTokens: admin.firestore.FieldValue.arrayRemove(...tokens)
   });
-  console.info(`[Notifications] Removed ${tokens.length} invalid FCM token(s) from ${userRef.id}.`);
+  console.info('[Notifications] Delivery or cleanup event.');
 };
 
 /**
@@ -92,7 +90,7 @@ const sendBatchWithRetry = async (admin, uid, tokens, message) => {
       // A thrown multicast request has an unknown delivery outcome. Retrying the
       // whole batch could redeliver to tokens FCM already accepted, so only
       // explicit per-token transient failures below are retried.
-      console.error(`[Notifications] FCM batch outcome unknown for ${uid}:`, error.message);
+      console.error('[Notifications] Delivery or cleanup event.');
       break;
     }
 
@@ -107,7 +105,7 @@ const sendBatchWithRetry = async (admin, uid, tokens, message) => {
       } else if (RETRYABLE_FCM_ERRORS.has(errorCode) && attempt < MAX_FCM_SEND_ATTEMPTS) {
         retryTokens.push(token);
       } else {
-        console.warn(`[Notifications] FCM delivery failed for ${uid}:`, errorCode || result.error?.message);
+        console.warn('[Notifications] Delivery or cleanup event.');
       }
     });
 
@@ -131,7 +129,9 @@ const sendToUser = async (admin, firestore, uid, { title, body, data, isCall = f
     return { delivered: 0, reason: 'missing_or_deleted' };
   }
 
-  const tokens = tokenList(userSnapshot.get('fcmTokens'));
+  const privateRef = userRef.collection('private').doc('push');
+  const privateTokens = (await privateRef.get()).get('fcmTokens') || [];
+  const tokens = tokenList([...new Set([...(userSnapshot.get('fcmTokens') || []), ...privateTokens])]);
   if (!tokens.length) {
     logEvent('recipient_skipped', { uid, reason: 'no_valid_tokens' });
     return { delivered: 0, reason: 'no_valid_tokens' };
@@ -166,9 +166,10 @@ const sendToUser = async (admin, firestore, uid, { title, body, data, isCall = f
   }
 
   try {
-    await removeInvalidTokens(admin, userRef, invalidTokens);
+    await removeInvalidTokens(admin, userRef, invalidTokens.filter(token => !privateTokens.includes(token)));
+    await removeInvalidTokens(admin, privateRef, invalidTokens.filter(token => privateTokens.includes(token)));
   } catch (error) {
-    console.error(`[Notifications] Could not clean invalid FCM tokens for ${uid}:`, error.message);
+    console.error('[Notifications] Delivery or cleanup event.');
   }
   logEvent('fcm_send_complete', { uid, tokenCount: tokens.length, invalidTokenCount: invalidTokens.length, type: data.type });
   return { delivered: tokens.length - invalidTokens.length };
@@ -278,7 +279,7 @@ const sendMessageNotification = async (admin, firestore, messageSnapshot) => {
       });
       await completeNotificationEvent(admin, eventRef, 'completed', result);
     } catch (error) {
-      await completeNotificationEvent(admin, eventRef, 'failed', { error: error.message }).catch(() => {});
+      await completeNotificationEvent(admin, eventRef, 'failed', { error: 'delivery-failed' }).catch(() => {});
       throw error;
     }
   }));
@@ -315,11 +316,11 @@ const startMessageListener = async (admin, firestore) => {
       const additions = snapshot.docChanges().filter((change) => change.type === 'added');
       additions.forEach((change) => {
         sendMessageNotification(admin, firestore, change.doc).catch((error) => {
-          console.error(`[Notifications] Message notification failed for ${change.doc.id}:`, error.message);
+          console.error('[Notifications] Delivery or cleanup event.');
         });
       });
     },
-    (error) => console.error('[Notifications] Firestore message listener failed:', error.message)
+    (error) => console.error('[Notifications] Firestore message listener failed:')
   );
 };
 
@@ -397,7 +398,7 @@ const startIncomingCallListener = async (admin, firestore) => {
           });
         await completeNotificationEvent(admin, eventRef, 'completed', result);
       } catch (error) {
-        console.error(`[Notifications] Call notification failed for ${callSnapshot.key}:`, error.message);
+        console.error('[Notifications] Delivery or cleanup event.');
       }
     };
     const removalHandler = (callSnapshot) => {
@@ -466,11 +467,11 @@ const startCallCleanupListener = async (admin) => {
 
     clearIncomingIndexes(callSnapshot)
       .then(() => callSnapshot.ref.remove())
-      .catch((error) => console.error(`[Notifications] Could not clean ended call ${callSnapshot.key}:`, error.message));
+      .catch(() => console.error('[Notifications] Call cleanup failed.'));
   };
   const removedHandler = (callSnapshot) => {
     clearIncomingIndexes(callSnapshot)
-      .catch((error) => console.error(`[Notifications] Could not clean incoming indexes for ${callSnapshot.key}:`, error.message));
+      .catch(() => console.error('[Notifications] Call cleanup failed.'));
   };
 
   callsRoot.on('child_changed', changedHandler);
@@ -489,7 +490,7 @@ const startCallCleanupListener = async (admin) => {
   const cleanupResults = await Promise.allSettled(staleCleanups);
   cleanupResults.forEach((result) => {
     if (result.status === 'rejected') {
-      console.error('[Notifications] Could not clean a stale ended call:', result.reason?.message || result.reason);
+      console.error('[Notifications] Could not clean a stale ended call:');
     }
   });
 
@@ -515,29 +516,29 @@ export const startNotificationService = async (admin) => {
   let stopCallCleanupListener = () => {};
   const purgeTimer = setInterval(() => {
     purgeExpiredNotificationEvents(firestore)
-      .catch((error) => console.error('[Notifications] Event ledger cleanup failed:', error.message));
+      .catch((error) => console.error('[Notifications] Event ledger cleanup failed:'));
   }, 6 * 60 * 60 * 1000);
   purgeTimer.unref?.();
   purgeExpiredNotificationEvents(firestore)
-    .catch((error) => console.error('[Notifications] Initial event ledger cleanup failed:', error.message));
+    .catch((error) => console.error('[Notifications] Initial event ledger cleanup failed:'));
 
   try {
     stopCallListener = await startIncomingCallListener(admin, firestore);
   } catch (error) {
-    console.error('[Notifications] RTDB call listener was not started:', error.message);
+    console.error('[Notifications] RTDB call listener was not started:');
   }
 
   try {
     stopCallCleanupListener = await startCallCleanupListener(admin);
   } catch (error) {
-    console.error('[Notifications] RTDB call cleanup listener was not started:', error.message);
+    console.error('[Notifications] RTDB call cleanup listener was not started:');
   }
 
   try {
     stopMessageListener = await messageListenerPromise;
     console.info('[Notifications] Message listener ready.');
   } catch (error) {
-    console.error('[Notifications] Firestore message listener was not started:', error.message);
+    console.error('[Notifications] Firestore message listener was not started:');
   }
 
   stopService = () => {

@@ -1,3 +1,4 @@
+import DownloadButton from '../features/install/DownloadButton.jsx';
 import { useEffect, useState } from 'react';
 import { Eye, EyeOff, Loader2, Lock, Mail, User, UserPlus } from 'lucide-react';
 import { emailLogin, emailSignup, googleLogin, verifyEmailWithCode } from '../firebase.js';
@@ -286,6 +287,7 @@ export default function AuthScreen() {
           <img src="https://www.svgrepo.com/show/475656/google-color.svg" alt="" className="h-5 w-5" />
           Continue with Google
         </button>
+        <DownloadButton />
       </section>
 
       {forgotOpen && <ForgotPasswordModal onClose={() => setForgotOpen(false)} />}

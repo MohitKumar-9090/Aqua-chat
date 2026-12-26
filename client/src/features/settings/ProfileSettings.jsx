@@ -158,7 +158,7 @@ export default function ProfileSettings({ firebaseUser, profile, setProfile, cha
             <div className="space-y-1 animate-fade-in">
               <Row icon={Shield} title="Account" subtitle={profile.email || firebaseUser?.email || 'Email and ID'} onClick={() => setPage('account')} />
               <Row icon={UserRound} title="Profile" subtitle={profile.displayName || 'Edit name, photo and about'} onClick={() => setPage('profile')} />
-              <Row icon={profile.settings?.theme === 'dark' ? Moon : Sun} title="Theme" subtitle={profile.settings?.theme === 'dark' ? 'Dark mode' : 'Light mode'} onClick={() => setPage('theme')} />
+              <Row icon={profile.settings?.theme === 'dark' ? Moon : Sun} title="Theme" subtitle={profile.settings?.theme === 'system' ? 'Device theme' : profile.settings?.theme === 'dark' ? 'Dark mode' : 'Light mode'} onClick={() => setPage('theme')} />
               <Row icon={Lock} title="Security" subtitle="Password, blocked users, status privacy" onClick={() => setPage('security')} />
               <Row icon={LogOut} title="Sign Out" subtitle="Log out from this device" tone="danger" onClick={onLogout}>
                 <span />
@@ -365,6 +365,7 @@ function ProfilePage({ profile, saving, setSaving, onSaved, setMessage }) {
 
 function ThemePage({ theme, onChange }) {
   const options = [
+    { id: 'system', title: 'Use device theme', icon: Sun },
     { id: 'light', title: 'Light Mode', icon: Sun },
     { id: 'dark', title: 'Dark Mode', icon: Moon }
   ];
