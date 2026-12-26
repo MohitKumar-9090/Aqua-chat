@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Home, LogOut, Search, Settings, UserPlus, Users, WifiOff, X } from 'lucide-react';
+import { Home, LogOut, Search, Settings, UserPlus, Users, WifiOff, X } from 'lucide-react';
 import EmailVerificationPanel from './components/auth/EmailVerificationPanel.jsx';
 import Avatar from './components/Avatar.jsx';
 import LoadingSpinner from './components/LoadingSpinner.jsx';
@@ -23,7 +23,7 @@ import { error as toastError, success as toastSuccess } from './utils/toast.js';
 import { initError } from './firebase.js';
 import { useAuth } from './hooks/useAuth.js';
 import { registerBackgroundSync, requestNotificationPermission, registerMessagingToken, showSystemNotification, onForegroundMessage, startSwKeepalive, stopSwKeepalive, subscribeMessagingTokenRefresh } from './pwa.js';
-import { useApkDownload } from './hooks/useApkDownload.js';
+import DownloadButton from './features/install/DownloadButton.jsx';
 import { useIsMobile } from './hooks/useIsMobile.js';
 import { getCallRuntime } from './utils/callRuntime.js';
 import { getCallMediaStream } from './utils/media.js';
@@ -36,7 +36,6 @@ import EmptyState from './features/chat/EmptyState.jsx';
 import PeopleSearchRow from './features/people/PeopleSearchRow.jsx';
 
 const AuthScreen = lazy(() => import('./components/AuthScreen.jsx'));
-const InstallAppPrompt = lazy(() => import('./features/install/InstallAppPrompt.jsx'));
 const StatusTray = lazy(() => import('./features/status/StatusTray.jsx'));
 const ChatPanel = lazy(() => import('./features/chat/ChatPanel.jsx'));
 const GroupModal = lazy(() => import('./features/settings/GroupModal.jsx'));
@@ -223,6 +222,26 @@ function ChatShell({ firebaseUser, profile, setProfile, logout }) {
   const [typing, setTyping] = useState(null);
   const [blockState, setBlockState] = useState({ blocked: new Set(), blockedBy: new Set() });
   const [panel, setPanel] = useState(() => new URLSearchParams(window.location.search).get('panel') || 'chats');
+  useEffect(() => {
+    const inviteId = /^#join=([a-zA-Z0-9]{20})$/.exec(window.location.hash)?.[1];
+    if (!inviteId) return;
+    let active = true;
+    api.invitation(inviteId).then(async invite => {
+      if (!active) return;
+      if (!window.confirm('Join ' + invite.name + '? Your profile will be visible to group members.')) {
+        window.history.replaceState(null, '', window.location.pathname);
+        return;
+      }
+      const chat = await api.acceptInvite(inviteId, invite.chatId);
+      if (active) {
+        setPanel('chats');
+        setSelectedChat(chat);
+        window.history.replaceState(null, '', window.location.pathname);
+      }
+    }).catch(() => { if (active) toastError('This group invitation is unavailable or has expired.'); });
+    return () => { active = false; };
+  }, [firebaseUser.uid]);
+
   const [groupOpen, setGroupOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [callState, setCallState] = useState(null);
@@ -264,16 +283,6 @@ function ChatShell({ firebaseUser, profile, setProfile, logout }) {
   const [remoteParticipants, setRemoteParticipants] = useState([]);
   const [connectionRequests, setConnectionRequests] = useState({ incoming: [], sent: [] });
   const [requestsOpen, setRequestsOpen] = useState(false);
-  const {
-    apkMetadata,
-    metadataError,
-    downloadProgress,
-    isDownloading,
-    showPrompt: showInstall,
-    smartInstall,
-    dismissPrompt: dismissInstallPrompt,
-    showInstallButton
-  } = useApkDownload();
   const [isOnline, setIsOnline] = useState(() => navigator.onLine);
   const peerConnectionRef = useRef(null);
   const localVideoRef = useRef(null);
@@ -402,7 +411,15 @@ function ChatShell({ firebaseUser, profile, setProfile, logout }) {
     return [...seen.values()];
   }, [chats, profile?._id]);
 
-  const theme = profile?.settings?.theme === 'dark' ? 'dark' : 'light';
+  const [systemDark, setSystemDark] = useState(() => window.matchMedia('(prefers-color-scheme: dark)').matches);
+  useEffect(() => {
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const update = () => setSystemDark(media.matches);
+    media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
+  }, []);
+  const mode = profile?.settings?.theme;
+  const theme = (mode === 'dark' || (mode === 'system' && systemDark)) ? 'dark' : 'light';
 
   useEffect(() => {
     document.documentElement.classList.toggle('theme-dark', theme === 'dark');
@@ -1250,39 +1267,6 @@ function ChatShell({ firebaseUser, profile, setProfile, logout }) {
     }
   };
 
-  const handleInstall = async () => {
-    const result = await smartInstall();
-    if (!result) return;
-
-    switch (result.outcome) {
-      case 'apk_started': {
-        // APK download initiated — request notification permission
-        const permission = await requestNotificationPermission();
-        if (permission === 'granted') {
-          const token = await registerMessagingToken();
-          if (token) {
-            api.saveMessagingToken(token).catch(console.error);
-          }
-        }
-        break;
-      }
-      case 'pwa_installed':
-        toastSuccess('AquaChat installed successfully!');
-        break;
-      case 'pwa_manual':
-        toastSuccess(result.instructions || 'Use the browser menu to install AquaChat.');
-        break;
-      case 'ios_coming_soon':
-        toastSuccess('AquaChat for iPhone is coming soon.');
-        break;
-      case 'app_store':
-        // Redirect already happened — nothing to do.
-        break;
-      default:
-        break;
-    }
-  };
-
   const sendPayload = async (payload) => {
     if (!selectedChat) return;
     if (selectedChat.type === 'direct' && selectedPeer && !canContactUser(blockStateRef.current, selectedPeer._id)) {
@@ -1290,7 +1274,7 @@ function ChatShell({ firebaseUser, profile, setProfile, logout }) {
       return;
     }
     const chatId = selectedChat._id;
-    const tempId = `temp_${Date.now()}`;
+    const tempId = 'temp_' + crypto.randomUUID();
     const clientCreatedAt = Date.now();
     const optimistic = {
       _id: tempId,
@@ -2379,16 +2363,7 @@ function ChatShell({ firebaseUser, profile, setProfile, logout }) {
               </div>
             </div>
             <div className="flex items-center gap-1">
-              {showInstallButton && (
-                <button
-                  onClick={handleInstall}
-                  disabled={isDownloading}
-                  className="rounded-2xl bg-cyan-500 p-2.5 text-white shadow-md shadow-cyan-200/60 transition duration-200 hover:bg-cyan-600 disabled:opacity-75 disabled:cursor-not-allowed"
-                  title="Download AquaChat"
-                >
-                  <Download size={18} />
-                </button>
-              )}
+              <DownloadButton compact />
               <button
                 onClick={() => setRequestsOpen(!requestsOpen)}
                 className="relative rounded-2xl p-2.5 text-slate-600 transition duration-200 hover:bg-aqua-100/60 hover:text-cyan-700"
@@ -2746,18 +2721,6 @@ function ChatShell({ firebaseUser, profile, setProfile, logout }) {
           />
         </Suspense>
       )}
-      {showInstall && (
-        <Suspense fallback={null}>
-          <InstallAppPrompt
-            apkMetadata={apkMetadata}
-            metadataError={metadataError}
-            isDownloading={isDownloading}
-            downloadProgress={downloadProgress}
-            onDownload={handleInstall}
-            onClose={dismissInstallPrompt}
-          />
-        </Suspense>
-      )}
       {deleteConfirmGroupId && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm transition-all duration-300 animate-fade-in">
           <div className="w-full max-w-sm transform rounded-3xl bg-white p-6 shadow-2xl transition-all duration-300 scale-100 border border-slate-100 animate-pop">
@@ -2847,7 +2810,7 @@ function ChatShell({ firebaseUser, profile, setProfile, logout }) {
             }
             try {
               await api.deletePersonalChat(chatId);
-              toastSuccess('Chat deleted successfully');
+              toastSuccess('Chat removed for you');
             } catch (err) {
               console.error('[Delete Chat Error] Chat ID:', chatId, '| UID:', String(firebaseUser?.uid || profile?._id || '').trim(), '| Error:', err);
               toastError(err.message || 'Could not delete chat');

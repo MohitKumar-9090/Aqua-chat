@@ -10,5 +10,16 @@
   },
   "storage": {
     "rules": "client/storage.rules"
+  },
+  "emulators": {
+    "firestore": {
+      "port": 18080
+    },
+    "database": {
+      "port": 19000
+    },
+    "ui": {
+      "enabled": false
+    }
   }
 }

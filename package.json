@@ -12,12 +12,24 @@
     "build": "npm --workspace client run build",
     "dev:server": "npm --workspace server run dev",
     "build:client": "npm --workspace client run build",
-    "start:server": "npm --workspace server start"
+    "start:server": "npm --workspace server start",
+    "test": "node --test test/*.test.mjs",
+    "test:ui": "node test/ui.mjs",
+    "test:rules": "firebase emulators:exec --project demo-aqua --only firestore,database \"node test/rules.mjs\"",
+    "lint": "eslint client/src server test"
   },
   "devDependencies": {
-    "concurrently": "^9.1.2"
+    "@eslint/js": "^9.39.5",
+    "@firebase/rules-unit-testing": "^5.0.2",
+    "concurrently": "^9.1.2",
+    "eslint": "^9.39.5",
+    "eslint-plugin-react": "^7.37.5",
+    "playwright": "^1.66.1"
   },
   "dependencies": {
     "dotenv": "^17.4.2"
+  },
+  "overrides": {
+    "@grpc/grpc-js": "^1.14.3"
   }
 }

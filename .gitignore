@@ -11,3 +11,17 @@ yarn-debug.log*
 yarn-error.log*
 server/.env.production
 client/.env.production
+
+!.env.example
+!**/.env.example
+.idea/
+.firebase/
+*.log
+*.pem
+*.jks
+*adminsdk*.json
+*.apk
+*.aab
+
+scratch*diff*.txt
+server/downloads/

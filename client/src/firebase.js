@@ -99,6 +99,7 @@ export const emailSignup = async ({ email, password, displayName }) => {
   const response = await fetch(`${serverUrl}/api/auth/send-verification`, {
     method: 'POST',
     headers: {
+      Authorization: 'Bearer ' + await credential.user.getIdToken(),
       'Content-Type': 'application/json'
     },
     body: JSON.stringify({
@@ -133,6 +134,7 @@ export const resendVerificationEmail = async (user) => {
   const response = await fetch(`${serverUrl}/api/auth/send-verification`, {
     method: 'POST',
     headers: {
+      Authorization: 'Bearer ' + await user.getIdToken(),
       'Content-Type': 'application/json'
     },
     body: JSON.stringify({

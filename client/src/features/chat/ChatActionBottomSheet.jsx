@@ -69,7 +69,7 @@ export default function ChatActionBottomSheet({
                   className="w-full flex items-center gap-3.5 rounded-2xl px-4 py-3.5 text-left text-sm font-bold text-rose-600 hover:bg-rose-50/50 transition active:scale-[0.99]"
                 >
                   <Trash2 size={18} className="text-rose-500" />
-                  Delete Chat
+                  Delete for me
                 </button>
               </>
             ) : (
@@ -123,7 +123,7 @@ export default function ChatActionBottomSheet({
                   className="w-full flex items-center gap-3 rounded-2xl px-3.5 py-2.5 text-left text-sm font-bold text-rose-600 hover:bg-rose-50/50 transition active:scale-[0.99]"
                 >
                   <Trash2 size={16} className="text-rose-500" />
-                  Delete Chat
+                  Delete for me
                 </button>
               </>
             ) : (

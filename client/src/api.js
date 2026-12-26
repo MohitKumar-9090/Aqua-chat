@@ -1,5 +1,5 @@
 import {
-  addDoc,
+  documentId, addDoc,
   arrayRemove,
   arrayUnion,
   collection,
@@ -17,9 +17,8 @@ import {
   Timestamp,
   updateDoc,
   where,
-  writeBatch
+  runTransaction, deleteField, FieldPath, writeBatch
 } from 'firebase/firestore';
-import { getDownloadURL, ref as storageRef, uploadBytes, uploadBytesResumable } from 'firebase/storage';
 import { compressProfilePhoto, prepareUploadFile, detectMessageType } from './utils/messageMedia.js';
 import { uploadToCloudinary, uploadImageToCloudinary } from './services/cloudinary.js';
 import { pruneStatusViewedLocal } from './utils/statusViewed.js';
@@ -200,7 +199,7 @@ const presentUser = (id, data = {}) => {
     connectionStatus: data.connectionStatus || 'none',
     connections: (data.connections || []).map(cId => String(cId || '').trim()),
     settings: {
-      theme: settings.theme === 'dark' ? 'dark' : 'light',
+      theme: data.themeMode ?? settings.theme ?? 'light',
       statusPrivacy: {
         mode: ['everyone', 'connections', 'selected'].includes(statusPrivacy.mode) ? statusPrivacy.mode : 'everyone',
         selectedIds: Array.isArray(statusPrivacy.selectedIds)
@@ -265,83 +264,6 @@ const readUsersByIds = async (ids = []) => {
   return users.filter(Boolean);
 };
 
-const uploadFileWithTimeout = async (ref, file, { onProgress, timeoutMs = 45000 } = {}) => {
-  const isSmallFile = file.size < 2 * 1024 * 1024; // 2MB
-
-  // For small files, use the faster, single-request uploadBytes (no resumable session overhead)
-  if (isSmallFile) {
-    let mockInterval;
-    if (onProgress) {
-      onProgress(10);
-      let progress = 10;
-      mockInterval = setInterval(() => {
-        progress = Math.min(90, progress + 15);
-        onProgress(progress);
-      }, 300);
-    }
-
-    try {
-      const uploadPromise = uploadBytes(ref, file, { contentType: file.type || 'application/octet-stream' });
-      const timeoutPromise = new Promise((_, reject) => {
-        setTimeout(() => reject(new Error('Upload timed out. Check your internet connection and Firebase Storage rules.')), timeoutMs);
-      });
-      await Promise.race([uploadPromise, timeoutPromise]);
-      if (onProgress) onProgress(100);
-    } catch (error) {
-      if (error?.code === 'storage/unauthorized') {
-        throw new Error('Upload is blocked by Firebase Storage permissions. Deploy storage rules and try again.');
-      }
-      throw error;
-    } finally {
-      if (mockInterval) clearInterval(mockInterval);
-    }
-    return;
-  }
-
-  // For larger files, use uploadBytesResumable but throttle the progress callback
-  const task = uploadBytesResumable(ref, file, { contentType: file.type || 'application/octet-stream' });
-
-  try {
-    await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        task.cancel();
-        reject(new Error('Upload timed out. Check your internet connection and Firebase Storage rules.'));
-      }, timeoutMs);
-
-      let lastProgress = 0;
-      task.on(
-        'state_changed',
-        (snapshot) => {
-          if (onProgress && snapshot.totalBytes) {
-            const progress = Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100);
-            // Throttle progress updates to prevent choking the main rendering thread
-            if (progress === 100 || progress - lastProgress >= 8) {
-              lastProgress = progress;
-              onProgress(progress);
-            }
-          }
-        },
-        (error) => {
-          clearTimeout(timeout);
-          reject(error);
-        },
-        () => {
-          clearTimeout(timeout);
-          resolve();
-        }
-      );
-    });
-  } catch (error) {
-    if (error?.code === 'storage/canceled') {
-      throw new Error('Upload timed out. Check your internet connection and Firebase Storage rules.');
-    }
-    if (error?.code === 'storage/unauthorized') {
-      throw new Error('Upload is blocked by Firebase Storage permissions. Deploy storage rules and try again.');
-    }
-    throw error;
-  }
-};
-
 export const primeUserCache = (user) => {
   if (user?._id) userCache.set(user._id, user);
 };
@@ -369,15 +291,16 @@ const chatDocToObjectFast = (snap) => {
 
 const buildChatObject = (snap, data, userMap) => {
   const normalizedParticipantIds = (data.participantIds || []).map(id => String(id || '').trim());
-  const normalizedAdminIds = (data.adminIds || []).map(id => String(id || '').trim());
-  const normalizedCreatedBy = data.createdBy ? String(data.createdBy).trim() : '';
+  const normalizedAdminIds = (data.adminIds ?? data.admins ?? []).map(id => String(id || '').trim());
+  const normalizedCreatedBy = String(data.createdBy ?? data.creatorId ?? '').trim();
   const myUid = currentUid();
   return {
     _id: snap.id,
     id: snap.id,
     type: data.type || 'direct',
-    name: data.name || '',
-    avatarUrl: data.avatarUrl || '',
+    name: data.name ?? data.title ?? '',
+    avatarUrl: data.avatarUrl ?? data.groupIcon ?? '',
+    description: data.description || '',
     participantIds: normalizedParticipantIds,
     adminIds: normalizedAdminIds,
     participants: normalizedParticipantIds.map((uid) => {
@@ -396,13 +319,14 @@ const buildChatObject = (snap, data, userMap) => {
       };
     }),
     createdBy: normalizedCreatedBy,
-    lastMessage: data.lastMessage || null,
+    lastMessage: typeof data.lastMessage === 'string' ? { body: data.lastMessage, type: 'text' } : data.lastMessage || null,
+    hidden: Boolean(data.hiddenFor?.[myUid]),
     unreadCount: Math.max(
       data.unreadCounts?.[myUid] || 0,
       data.unreadCounts?.[myUid + ' '] || 0,
       data.unreadCounts?.[' ' + myUid] || 0
     ),
-    updatedAt: safeIsoString(data.updatedAt) || safeIsoString(data.lastMessage?.createdAt) || safeIsoString(data.createdAt) || new Date().toISOString()
+    updatedAt: safeIsoString(data.lastMessageAt) || safeIsoString(data.updatedAt) || safeIsoString(data.lastMessage?.createdAt) || safeIsoString(data.createdAt) || new Date().toISOString()
   };
 };
 
@@ -531,7 +455,7 @@ export const subscribeChats = (handler) => {
 
   const emit = () => {
     if (!isSubscribed) return;
-    const sorted = [...chatCache.values()].sort((a, b) => {
+    const sorted = [...chatCache.values()].filter(chat => !chat.hidden).sort((a, b) => {
       const tA = parseDate(a.updatedAt);
       const tB = parseDate(b.updatedAt);
       return tB - tA;
@@ -636,7 +560,7 @@ const mapMessageDoc = (messageSnap, chatId) => {
   const data = messageSnap.data();
   const sender = data.sender && typeof data.sender === 'object'
     ? data.sender
-    : { _id: data.senderId, displayName: 'AquaChat user' };
+    : { _id: data.senderId, displayName: data.senderName || 'AquaChat user' };
 
   return {
     _id: messageSnap.id,
@@ -661,7 +585,9 @@ const mapMessageDoc = (messageSnap, chatId) => {
       body: data.replyToBody || ''
     } : null),
     deletedFor: data.deletedFor || [],
-    deletedForEveryone: Boolean(data.deletedForEveryone),
+    deletedForEveryone: Boolean(data.deletedForEveryone || data.isDeleted || data.type === 'deleted'),
+    reactions: data.reactions ?? {},
+    editedAt: safeIsoString(data.editedAt) || null,
     deletedAt: safeIsoString(data.deletedAt) || null,
     status: data.status || 'sent',
     seenBy: data.seenBy || [],
@@ -730,6 +656,7 @@ export const messagesListEqual = (a, b) => {
     const x = a[i];
     const y = b[i];
     if (x._id !== y._id || x.pending !== y.pending) return false;
+    if (x.editedAt !== y.editedAt || JSON.stringify(x.reactions) !== JSON.stringify(y.reactions)) return false;
     if (x.body !== y.body || x.mediaUrl !== y.mediaUrl || x.type !== y.type) return false;
     if (x.fileName !== y.fileName || x.deletedForEveryone !== y.deletedForEveryone) return false;
     if ((x.replyTo?.messageId || '') !== (y.replyTo?.messageId || '')) return false;
@@ -1089,7 +1016,7 @@ export const api = {
     const nextSettings = {
       ...currentSettings,
       ...settings,
-      theme: settings.theme === 'dark' ? 'dark' : (settings.theme === 'light' ? 'light' : currentSettings.theme || 'light'),
+      theme: ['dark', 'light', 'system'].includes(settings.theme) ? settings.theme : currentSettings.theme || 'light',
       statusPrivacy: {
         mode: ['everyone', 'connections', 'selected'].includes(statusPrivacy.mode) ? statusPrivacy.mode : 'everyone',
         selectedIds: Array.isArray(statusPrivacy.selectedIds)
@@ -1098,7 +1025,7 @@ export const api = {
       }
     };
     await updateDoc(doc(firestore, 'users', uid), {
-      settings: nextSettings,
+      settings: nextSettings, themeMode: nextSettings.theme,
       updatedAt: serverTimestamp()
     });
     const merged = presentUser(uid, { ...current, settings: nextSettings });
@@ -1193,7 +1120,7 @@ export const api = {
     const q = query(collection(firestore, 'chats'), where('participantIds', 'array-contains', currentUid()));
     const snap = await getDocs(q);
     const chats = await Promise.all(snap.docs.map(chatDocToObject));
-    return { chats: chats.sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt)) };
+    return { chats: chats.filter(chat => !chat.hidden).sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt)) };
   },
 
   createDirectChat: async (userIdInput) => {
@@ -1205,15 +1132,26 @@ export const api = {
     const ref = doc(firestore, 'chats', chatId);
     await setDoc(ref, {
       type: 'direct',
-      participantIds: [uid, userId],
-      adminIds: [uid],
-      createdBy: uid,
-      updatedAt: serverTimestamp(),
-      createdAt: serverTimestamp()
+      participantIds: [uid, userId].sort(),
+      participants: [uid, userId].sort()
     }, { merge: true });
     return { chat: await chatDocToObject(await getDoc(ref)) };
   },
 
+  invitation: async id => {
+    const invite = await getDoc(doc(firestore,'groupInvites',id));
+    if (!invite.exists()) throw new Error('Invitation unavailable.');
+    return invite.data();
+  },
+  acceptInvite: async (inviteId, chatId) => {
+    const uid = currentUid();
+    const chat = doc(firestore, 'chats', chatId);
+    const batch = writeBatch(firestore);
+    batch.set(doc(firestore,'joinProofs',uid),{ inviteId });
+    batch.update(chat,{ participantIds: arrayUnion(uid) });
+    await batch.commit();
+    return chatDocToObject(await getDoc(chat));
+  },
   createGroupChat: async ({ name, avatarUrl = '', memberIds = [] }) => {
     const uid = currentUid();
     const normalizedUid = String(uid).trim();
@@ -1224,6 +1162,7 @@ export const api = {
       name: name.trim(),
       avatarUrl,
       participantIds,
+      title: name.trim(), groupIcon: avatarUrl, admins: [normalizedUid], creatorId: normalizedUid,
       adminIds: [normalizedUid],
       createdBy: normalizedUid,
       createdAt: serverTimestamp(),
@@ -1233,7 +1172,11 @@ export const api = {
   },
 
   updateGroup: async (chatId, body) => {
-    await updateDoc(doc(firestore, 'chats', chatId), { ...body, updatedAt: serverTimestamp() });
+    const changes = { updatedAt: serverTimestamp() };
+    if (typeof body.name === 'string') changes.title = changes.name = body.name.trim();
+    if (typeof body.avatarUrl === 'string') changes.groupIcon = changes.avatarUrl = body.avatarUrl;
+    if (typeof body.description === 'string') changes.description = body.description.trim();
+    await updateDoc(doc(firestore, 'chats', chatId), changes);
     return { chat: await chatDocToObject(await getDoc(doc(firestore, 'chats', chatId))) };
   },
 
@@ -1249,21 +1192,11 @@ export const api = {
       throw new Error('Only groups can be deleted.');
     }
     const normalizedUid = String(uid).trim();
-    const isCreator = String(chatData.createdBy || '').trim() === normalizedUid;
-    const adminIds = Array.isArray(chatData.adminIds) ? chatData.adminIds.map(id => String(id || '').trim()) : [];
+    const isCreator = String(chatData.createdBy ?? chatData.creatorId ?? '').trim() === normalizedUid;
+    const adminIds = (chatData.adminIds ?? chatData.admins ?? []).map(id => String(id || '').trim());
     const isAdmin = adminIds.includes(normalizedUid);
     if (!isCreator && !isAdmin) {
       throw new Error('Only the group creator or admins can delete the group.');
-    }
-
-    // 0. Ensure adminIds field exists and includes the creator so Firestore
-    //    security rules don't fail on missing/malformed adminIds.
-    const needsAdminFix = !Array.isArray(chatData.adminIds) || (isCreator && !adminIds.includes(normalizedUid));
-    if (needsAdminFix) {
-      const fixedAdminIds = Array.isArray(chatData.adminIds) 
-        ? [...new Set([...adminIds, normalizedUid])] 
-        : [normalizedUid];
-      await updateDoc(chatRef, { adminIds: fixedAdminIds });
     }
 
     // 1. Delete all messages first (subcollection)
@@ -1282,33 +1215,6 @@ export const api = {
 
     // 2. Delete parent chat document
     await deleteDoc(chatRef);
-
-    // 3. Clean up RTDB call sessions
-    try {
-      const { get, update } = await import('firebase/database');
-      const callsRef = dbRef(realtimeDb, 'calls');
-      const snapshot = await get(callsRef);
-      if (snapshot.exists()) {
-        const callsData = snapshot.val();
-        const updates = {};
-        Object.keys(callsData).forEach((callId) => {
-          if (callId.startsWith(`group_call_${chatId}`)) {
-            updates[`calls/${callId}`] = null;
-            const callData = callsData[callId];
-            if (callData?.participants) {
-              Object.keys(callData.participants).forEach((pId) => {
-                updates[`userIncoming/${pId}/${callId}`] = null;
-              });
-            }
-          }
-        });
-        if (Object.keys(updates).length > 0) {
-          await update(dbRef(realtimeDb), updates);
-        }
-      }
-    } catch (error) {
-      console.warn('[WebRTC] RTDB group call cleanup failed or skipped:', error.message);
-    }
 
     return { ok: true };
   },
@@ -1329,8 +1235,8 @@ export const api = {
       if (!chatSnap.exists()) throw new Error('Group not found.');
       const chatData = chatSnap.data();
       const normalizedUid = String(uid).trim();
-      const isCreator = String(chatData.createdBy || '').trim() === normalizedUid;
-      const adminIds = Array.isArray(chatData.adminIds) ? chatData.adminIds.map(id => String(id || '').trim()) : [];
+      const isCreator = String(chatData.createdBy ?? chatData.creatorId ?? '').trim() === normalizedUid;
+      const adminIds = (chatData.adminIds ?? chatData.admins ?? []).map(id => String(id || '').trim());
       if (!isCreator && !adminIds.includes(normalizedUid)) {
         throw new Error('Only admins can remove members.');
       }
@@ -1338,10 +1244,10 @@ export const api = {
     // Remove from both participantIds and adminIds (if they were an admin)
     await updateDoc(chatRef, {
       participantIds: arrayRemove(trimmedId),
-      adminIds: arrayRemove(trimmedId),
+      adminIds: arrayRemove(trimmedId), admins: arrayRemove(trimmedId),
       updatedAt: serverTimestamp()
     });
-    return { chat: await chatDocToObject(await getDoc(chatRef)) };
+    return { chat: trimmedId === uid ? null : await chatDocToObject(await getDoc(chatRef)) };
   },
 
   makeAdmin: async (chatId, userId) => {
@@ -1353,12 +1259,12 @@ export const api = {
     if (!chatSnap.exists()) throw new Error('Group not found.');
     const chatData = chatSnap.data();
     const normalizedUid = String(uid).trim();
-    const isCreator = String(chatData.createdBy || '').trim() === normalizedUid;
-    const adminIds = Array.isArray(chatData.adminIds) ? chatData.adminIds.map(id => String(id || '').trim()) : [];
+    const isCreator = String(chatData.createdBy ?? chatData.creatorId ?? '').trim() === normalizedUid;
+    const adminIds = (chatData.adminIds ?? chatData.admins ?? []).map(id => String(id || '').trim());
     if (!isCreator && !adminIds.includes(normalizedUid)) {
       throw new Error('Only admins can promote members.');
     }
-    await updateDoc(chatRef, { adminIds: arrayUnion(trimmedId), updatedAt: serverTimestamp() });
+    await updateDoc(chatRef, { adminIds: [...new Set([...adminIds, trimmedId])], admins: [...new Set([...adminIds, trimmedId])], updatedAt: serverTimestamp() });
     return { chat: await chatDocToObject(await getDoc(chatRef)) };
   },
 
@@ -1367,11 +1273,11 @@ export const api = {
     const snap = await getDoc(chatRef);
     if (!snap.exists()) throw new Error('Group not found');
     const data = snap.data();
-    const currentAdminIds = (data.adminIds || []).map((id) => String(id || '').trim());
+    const currentAdminIds = (data.adminIds ?? data.admins ?? []).map((id) => String(id || '').trim());
     const uid = currentUid();
     const cleanNewAdminId = String(newAdminId || '').trim();
     const updatedAdminIds = [...new Set([...currentAdminIds.filter((id) => id !== uid), cleanNewAdminId])];
-    await updateDoc(chatRef, { adminIds: updatedAdminIds, updatedAt: serverTimestamp() });
+    await updateDoc(chatRef, { adminIds: updatedAdminIds, admins: updatedAdminIds, updatedAt: serverTimestamp() });
     return { chat: await chatDocToObject(await getDoc(chatRef)) };
   },
 
@@ -1387,22 +1293,11 @@ export const api = {
       throw new Error('Groups must be deleted via group deletion.');
     }
 
-    // 1. Delete all messages first (subcollection)
-    const messagesQuery = query(collection(firestore, 'chats', chatId, 'messages'));
-    const messagesSnap = await getDocs(messagesQuery);
-    
-    const batchSize = 400;
-    for (let i = 0; i < messagesSnap.docs.length; i += batchSize) {
-      const batch = writeBatch(firestore);
-      const chunk = messagesSnap.docs.slice(i, i + batchSize);
-      chunk.forEach((messageDoc) => {
-        batch.delete(messageDoc.ref);
-      });
-      await batch.commit();
+    const snapshot = await getDocs(collection(chatRef, 'messages'));
+    for (let i = 0; i < snapshot.size; i += 400) {
+      await api.deleteMessagesForMe(chatId, snapshot.docs.slice(i, i + 400).map(d => d.id));
     }
-
-    // 2. Delete parent chat document
-    await deleteDoc(chatRef);
+    await updateDoc(chatRef, new FieldPath('hiddenFor', uid), serverTimestamp());
     return { ok: true };
   },
 
@@ -1462,8 +1357,10 @@ export const api = {
       const peerId = participantIds.find((id) => id !== uid);
       if (peerId) await ensureContactAllowed(uid, peerId);
     }
-    const messageRef = doc(collection(firestore, 'chats', chatId, 'messages'));
-    const sender = senderInput || (await readUserCached(uid));
+    const messagesRef = collection(firestore, 'chats', chatId, 'messages');
+    const messageRef = callerLocalKey ? doc(messagesRef, 'msg_' + uid + '_' + callerLocalKey) : doc(messagesRef);
+    const profile = senderInput || (await readUserCached(uid));
+    const sender = { _id: uid, uid, displayName: profile.displayName || profile.name || 'Aqua Chat user', avatarUrl: profile.avatarUrl || '' };
     const clientCreatedAt = callerTimestamp || Date.now();
     const replyToId = payload.replyTo ? (payload.replyTo.messageId || payload.replyTo._id || payload.replyTo.id) : null;
     const replyToBody = payload.replyTo ? (payload.replyTo.body || '') : null;
@@ -1515,6 +1412,8 @@ export const api = {
 
     batch.update(chatRef, {
       lastMessage: preview,
+      lastMessageAt: serverTimestamp(),
+      hiddenFor: deleteField(),
       updatedAt: serverTimestamp(),
       ...unreadIncrements
     });
@@ -1545,6 +1444,47 @@ export const api = {
     };
   },
 
+  toggleStar: (chatId, id) => runTransaction(firestore, async tx => {
+    const prefs = doc(firestore, 'users', currentUid(), 'preferences', chatId);
+    const starred = (await tx.get(prefs)).data()?.starred || [];
+    const remove = starred.includes(id);
+    tx.set(prefs, { starred: remove ? arrayRemove(id) : arrayUnion(id) }, { merge:true });
+    return !remove;
+  }),
+
+  starred: async chatId => {
+    const prefs = await getDoc(doc(firestore, 'users', currentUid(), 'preferences', chatId));
+    const ids = prefs.data()?.starred || [];
+    const rows = [];
+    for (let i = 0; i < ids.length; i += 25) {
+      const page = await getDocs(query(collection(firestore,'chats',chatId,'messages'), where(documentId(),'in',ids.slice(i,i+25))));
+      rows.push(...page.docs.map(snap => mapMessageDoc(snap, chatId)));
+    }
+    return sortMessages(filterVisibleMessages(rows,currentUid()).filter(m => !m.deletedForEveryone));
+  },
+
+  editText: (chatId, original, value) => runTransaction(firestore, async tx => {
+    const body = value.trim();
+    const chat = doc(firestore, 'chats', chatId);
+    const message = doc(chat, 'messages', original._id);
+    const data = (await tx.get(message)).data();
+    const preview = (await tx.get(chat)).data()?.lastMessage;
+    if (!body || body.length > 4096 || data?.senderId !== currentUid() || data.type !== 'text' ||
+      data.isDeleted || data.deletedForEveryone || data.body !== original.body) {
+      throw new Error('Reopen the message and try again.');
+    }
+    tx.update(message, { body, editedAt: serverTimestamp() });
+    if (preview?._id === original._id) tx.update(chat, { 'lastMessage.body': body });
+  }),
+
+  react: (chatId, id, emoji) => runTransaction(firestore, async tx => {
+    const ref = doc(firestore, 'chats', chatId, 'messages', id);
+    const data = (await tx.get(ref)).data();
+    const uid = currentUid();
+    if (!data || data.deletedForEveryone || data.isDeleted) throw new Error('Message removed.');
+    tx.update(ref, new FieldPath('reactions', uid), data.reactions?.[uid] === emoji ? deleteField() : emoji);
+  }),
+
   deleteMessageForMe: async (chatId, messageId) => {
     const uid = currentUid();
     const messageRef = doc(firestore, 'chats', chatId, 'messages', messageId);
@@ -1560,7 +1500,7 @@ export const api = {
     if (String(snap.data().senderId || '').trim() !== String(uid || '').trim()) throw new Error('Only the sender can delete this message for everyone.');
 
     await updateDoc(messageRef, {
-      deletedForEveryone: true,
+      deletedForEveryone: true, isDeleted: true, type: 'deleted', fileName: '',
       body: '',
       mediaUrl: '',
       deletedAt: serverTimestamp(),
@@ -1681,7 +1621,7 @@ export const api = {
       throw new Error('Invalid messaging token');
     }
     const uid = currentUid();
-    const userRef = doc(firestore, 'users', uid);
+    const userRef = doc(firestore, 'users', uid, 'private', 'push');
     const storageKey = `aquachat.fcmToken.${uid}`;
     const previousToken = typeof window !== 'undefined' ? window.localStorage.getItem(storageKey) : null;
     const tokenUpdate = {
@@ -1690,22 +1630,20 @@ export const api = {
     };
     // Keep one token per browser installation.  Other installations retain
     // their own token, while a browser-side FCM rotation replaces its old one.
-    try {
-      if (previousToken && previousToken !== token) {
-        await updateDoc(userRef, {
-          fcmTokens: arrayRemove(previousToken),
-          updatedAt: serverTimestamp()
-        });
-      }
-      await updateDoc(userRef, tokenUpdate);
-    } catch (error) {
-      await setDoc(userRef, {
-        fcmTokens: [token],
-        updatedAt: serverTimestamp()
-      }, { merge: true });
+    if (previousToken && previousToken !== token) {
+      await setDoc(userRef, { fcmTokens: arrayRemove(previousToken) }, { merge: true });
     }
+    await setDoc(userRef, tokenUpdate, { merge: true });
     if (typeof window !== 'undefined') window.localStorage.setItem(storageKey, token);
     return { ok: true };
+  },
+
+  removeMessagingToken: async uid => {
+    const key = 'aquachat.fcmToken.' + uid;
+    const token = localStorage.getItem(key);
+    if (!token) return;
+    localStorage.removeItem(key);
+    await setDoc(doc(firestore, 'users', uid, 'private', 'push'), { fcmTokens: arrayRemove(token) }, { merge:true });
   },
 
   subscribeUser: (uid, handler) => {
@@ -1946,10 +1884,11 @@ export const api = {
     if (receiverId !== uid) throw new Error('You can only accept requests sent to you.');
     if (data.status !== 'pending') throw new Error('Request is not pending.');
     
-    await updateDoc(doc(firestore, 'connectionRequests', requestId), { status: 'accepted' });
-    await updateDoc(doc(firestore, 'users', uid), { connections: arrayUnion(senderId) });
-    await updateDoc(doc(firestore, 'users', senderId), { connections: arrayUnion(uid) });
-    
+    const batch = writeBatch(firestore);
+    batch.update(snap.ref, { status: 'accepted' });
+    batch.update(doc(firestore, 'users', uid), { connections: arrayUnion(senderId) });
+    batch.update(doc(firestore, 'users', senderId), { connections: arrayUnion(uid) });
+    await batch.commit();
     const { chat } = await api.createDirectChat(senderId);
     return { status: 'connected', chatId: chat._id, chat };
   },

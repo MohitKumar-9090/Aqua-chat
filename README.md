@@ -1,88 +1,28 @@
-# AquaChat
+# Aqua Chat
 
-A full-stack WhatsApp-like web app with React, Tailwind CSS, Node.js, Express, MongoDB, Firebase Authentication, Cloudinary media uploads, Socket.IO realtime messaging, and WebRTC call signaling.
+A React and Vite web client with an Express API, Firebase Auth, Firestore, Realtime Database, FCM and Cloudinary. [Aqua Chat Android](https://github.com/MohitKumar-9090/Aqua-chat-app) shares this backend. This branch is under test. See [rollout and migration notes](ROLLOUT.md).
 
-## Features
+## Development and checks
 
-- Firebase authentication with email/password, Google, and phone OTP.
-- Persistent auth state and backend Firebase ID token verification.
-- User profiles with display name, avatar, bio, online status, and last seen.
-- Direct chats, group chats, admin add/remove controls, typing indicators, delivery receipts, and seen receipts.
-- Paginated message history from MongoDB.
-- Cloudinary-backed image, video, audio, and voice note uploads.
-- 24-hour statuses with seen tracking and MongoDB TTL expiration.
-- Voice/video call flow using WebRTC peer connections and Socket.IO signaling.
-- Mobile-first WhatsApp-style light UI with aqua and baby pink accents.
+Use Node 24.12 or later, Java 21 and firebase-tools 15.1.0. Run from the repository root.
 
-## Project Structure
-
-```text
-client/
-server/
-  config/
-  controllers/
-  middleware/
-  models/
-  routes/
-  socket/
+```sh
+npm ci
+npm run lint
+npm test
+npm run test:rules
+npx playwright install chromium firefox
+npm run test:ui
+npm audit --audit-level=high
+npm run build
 ```
 
-## Environment
+The rules suite uses a demo project and the Firestore and RTDB emulators. The UI test uses a local Vite server, an isolated browser and simulated GitHub release metadata. CI runs Chromium and Firefox. Locally the default is installed Chrome. CI=true selects both Playwright engines. No test sends mail to real users.
 
-Create `server/.env`:
+Copy the client and server .env.example files into their respective ignored .env files. Use an isolated Firebase project for development. Enable email/password and Google sign-in, add authorized domains and supply the FCM web push key. Run `npm run dev:server` and `npm run dev` in separate terminals. The Vite dev proxy sends /api requests to localhost port 5000. Keep server credentials out of VITE variables.
 
-```env
-MONGODB_URI=YOUR_MONGODB_URI
-CLOUDINARY_CLOUD_NAME=YOUR_CLOUD_NAME
-CLOUDINARY_API_KEY=YOUR_API_KEY
-CLOUDINARY_API_SECRET=YOUR_API_SECRET
+## Production
 
-FIREBASE_PROJECT_ID=YOUR_PROJECT_ID
-FIREBASE_CLIENT_EMAIL=YOUR_CLIENT_EMAIL
-FIREBASE_PRIVATE_KEY=YOUR_PRIVATE_KEY
-```
+Vercel serves client/dist. Set the project root to client, install workspace dependencies from the root and use the client build script. The client/vercel.json rewrite targets the Render Express API. Render uses render.yaml. Configure the exact HTTPS frontend origin, a Firebase service account through the deployment secret store, a verified Resend sender and Cloudinary server credentials. Set TRUST_PROXY_HOPS=1 only for a single trusted proxy that replaces forwarded addresses. Without that, requests may share an IP rate limit. Multi-instance deployments need a shared limiter. TURN_CREDENTIALS_URL is a server-only HTTPS endpoint returning short-lived ICE server entries. Configure any provider-side quotas before enabling it.
 
-Create `client/.env`:
-
-```env
-REACT_APP_FIREBASE_API_KEY=YOUR_FIREBASE_API_KEY
-REACT_APP_FIREBASE_AUTH_DOMAIN=YOUR_AUTH_DOMAIN
-REACT_APP_FIREBASE_PROJECT_ID=YOUR_PROJECT_ID
-REACT_APP_FIREBASE_APP_ID=YOUR_APP_ID
-```
-
-For local development, also set:
-
-```env
-# server/.env
-CLIENT_URL=http://localhost:5173
-PORT=5000
-
-# client/.env
-REACT_APP_API_URL=http://localhost:5000/api
-REACT_APP_SOCKET_URL=http://localhost:5000
-```
-
-## Run Locally
-
-```bash
-npm install
-npm run dev:server
-npm run dev:client
-```
-
-Open `http://localhost:5173`.
-
-## Deployment
-
-- Deploy `client/` to Vercel. Set the frontend Firebase variables plus `REACT_APP_API_URL` and `REACT_APP_SOCKET_URL` to your Render server URL.
-- Deploy `server/` to Render. Set all backend secrets, `CLIENT_URL` to the Vercel app URL, and keep Firebase private key line breaks escaped as `\n`.
-- Use HTTPS in production so Firebase phone auth, media capture, and WebRTC APIs work reliably.
-
-## Notes
-
-- The frontend only receives Firebase public config.
-- The backend verifies Firebase ID tokens before every protected API route and socket connection.
-- MongoDB indexes are defined for users, chat membership, message pagination, and status expiration.
-- Cloudinary stores media bytes; MongoDB stores URLs and Cloudinary public IDs.
-"# Aqua-chat" 
+The Android download panel checks the [mobile repository](https://github.com/MohitKumar-9090/Aqua-chat-app/releases) on demand. A stable vX.Y.Z release must contain an uploaded, nonempty AquaChat.apk. Only then does the panel display the fixed latest download link and locally rendered QR. No APK is bundled with the website. Service worker caching and notification registration remain separate. A usable production build requires real public Firebase client settings. A successful compilation by itself does not verify login or cloud services.

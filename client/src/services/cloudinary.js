@@ -22,6 +22,7 @@ const UPLOAD_TIMEOUT_MS = 60_000;
  * @returns {Promise<{ url: string, secureUrl: string, publicId: string, resourceType: string, width: number, height: number, format: string, bytes: number }>}
  */
 export const uploadToCloudinary = (file, { folder, resourceType = 'auto', onProgress } = {}) => {
+  if (!file?.size || file.size > 25 * 1024 * 1024 || !/^(?:image\/(?:jpeg|png|gif|webp|heic)|video\/(?:mp4|webm|quicktime)|audio\/(?:mp4|webm|mpeg|aac|ogg|wav)|application\/(?:pdf|msword|vnd\.openxmlformats-officedocument\.[\w.]+)|text\/(?:plain|csv))(?:;.*)?$/i.test(file.type)) return Promise.reject(new Error('Use a supported file up to 25 MiB.'));
   if (!CLOUD_NAME || !UPLOAD_PRESET) {
     return Promise.reject(new Error('Cloudinary is not configured. Check VITE_CLOUDINARY_CLOUD_NAME and VITE_CLOUDINARY_UPLOAD_PRESET.'));
   }

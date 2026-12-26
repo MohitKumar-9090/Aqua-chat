@@ -1,47 +1,8 @@
-const METERED_BASE_URL =
-  import.meta.env.VITE_METERED_TURN_BASE_URL ||
-  import.meta.env.REACT_APP_METERED_TURN_BASE_URL ||
-  'https://aqua-chat.metered.live/api/v1/turn/credentials';
-
-const FALLBACK_ICE_SERVERS = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:openrelay.metered.ca:80' },
-  {
-    urls: [
-      'turn:openrelay.metered.ca:80',
-      'turn:openrelay.metered.ca:443',
-      'turn:openrelay.metered.ca:443?transport=tcp',
-      'turns:openrelay.metered.ca:443?transport=tcp'
-    ],
-    username: 'openrelayproject',
-    credential: 'openrelayproject'
-  }
-];
-
-/** Default TTL when API does not return expiry (Metered credentials are typically long-lived). */
-const DEFAULT_CACHE_TTL_MS = 23 * 60 * 60 * 1000;
-
+import { auth } from '../firebase.js';
+const FALLBACK_ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun1.l.google.com:19302' }];
+const DEFAULT_CACHE_TTL_MS = 300000;
 let sessionCache = null;
 let inflightRequest = null;
-
-const buildCredentialsUrl = () => {
-  const fullUrl = (
-    import.meta.env.VITE_METERED_TURN_CREDENTIALS_URL ||
-    import.meta.env.REACT_APP_METERED_TURN_CREDENTIALS_URL
-  )?.trim();
-  if (fullUrl) return fullUrl;
-
-  const apiKey = (
-    import.meta.env.VITE_METERED_TURN_API_KEY ||
-    import.meta.env.REACT_APP_METERED_TURN_API_KEY
-  )?.trim();
-  if (!apiKey) return null;
-
-  const url = new URL(METERED_BASE_URL);
-  url.searchParams.set('apiKey', apiKey);
-  return url.toString();
-};
 
 const normalizeEntry = (entry) => {
   if (!entry) return null;
@@ -67,24 +28,22 @@ const normalizeIceServers = (payload) => {
 const resolveCacheTtl = (payload) => {
   const ttlSeconds = payload?.ttl || payload?.ttlSeconds || payload?.expiresIn;
   if (typeof ttlSeconds === 'number' && ttlSeconds > 60) {
-    return ttlSeconds * 1000;
+    return Math.min(300, ttlSeconds) * 900;
   }
   return DEFAULT_CACHE_TTL_MS;
 };
 
 const fetchFromMetered = async () => {
-  const url = buildCredentialsUrl();
-  if (!url) {
-    console.warn('[ICE] VITE_METERED_TURN_API_KEY or VITE_METERED_TURN_CREDENTIALS_URL not set; using STUN fallback.');
-    return { servers: FALLBACK_ICE_SERVERS, source: 'fallback' };
-  }
-
+  const token = await auth?.currentUser?.getIdToken();
+  if (!token) return { servers: FALLBACK_ICE_SERVERS, source: 'fallback' };
+  const url = (import.meta.env.VITE_SERVER_URL || '') + '/api/calls/ice';
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12_000);
 
   try {
     const response = await fetch(url, {
       method: 'GET',
+      headers: { Authorization: 'Bearer ' + token },
       credentials: 'omit',
       cache: 'no-store',
       signal: controller.signal
@@ -102,7 +61,7 @@ const fetchFromMetered = async () => {
     }
 
     return {
-      servers,
+      servers: [...FALLBACK_ICE_SERVERS, ...servers],
       source: 'metered',
       expiresAt: Date.now() + resolveCacheTtl(payload)
     };

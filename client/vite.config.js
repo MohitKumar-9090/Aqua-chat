@@ -4,6 +4,7 @@ import react from '@vitejs/plugin-react';
 export default defineConfig({
   envPrefix: ['VITE_', 'REACT_APP_'],
   plugins: [react()],
+  esbuild: { drop: ['console', 'debugger'] },
   build: {
     minify: 'esbuild',
     target: 'es2020',
